@@ -1,13 +1,22 @@
-from flask import Blueprint, request, jsonify
+from flask import Blueprint, request
 from flask_jwt_extended import jwt_required, get_jwt_identity
 from datetime import datetime
+import logging
 
 from app import db
 from app.models import SmartDevice, DeviceData, Elderly, User, Alert
-from app.utils.geo import calculate_distance
-from app.services.alert_service import AlertService
+from app.utils.response import ApiResponseBuilder, ApiResponse
+from app.utils.exceptions import (
+    NotFoundException,
+    ForbiddenException,
+    BadRequestException,
+    ConflictException
+)
+from app.utils.database import DatabaseContext, execute_db_operation
 
 devices = Blueprint('devices', __name__)
+logger = logging.getLogger(__name__)
+db_context = DatabaseContext(db)
 
 
 @devices.route('', methods=['GET'])
@@ -15,6 +24,9 @@ devices = Blueprint('devices', __name__)
 def get_all_devices():
     current_user_id = get_jwt_identity()
     user = User.query.get(current_user_id)
+    
+    if not user:
+        raise NotFoundException(message='用户不存在')
     
     page = request.args.get('page', 1, type=int)
     per_page = request.args.get('per_page', 20, type=int)
@@ -61,18 +73,21 @@ def get_all_devices():
         }
         devices_data.append(device_data)
     
-    return jsonify({
-        'devices': devices_data,
-        'total': pagination.total,
-        'pages': pagination.pages,
-        'current_page': page
-    }), 200
+    return ApiResponseBuilder.paginated(
+        items=devices_data,
+        total=pagination.total,
+        page=page,
+        per_page=per_page,
+        pages=pagination.pages
+    ).to_json(), 200
 
 
 @devices.route('/<int:device_id>', methods=['GET'])
 @jwt_required()
 def get_device(device_id):
-    device = SmartDevice.query.get_or_404(device_id)
+    device = SmartDevice.query.get(device_id)
+    if not device:
+        raise NotFoundException(message=f'设备不存在: {device_id}')
     
     elderly = device.elderly
     device_data = {
@@ -112,7 +127,7 @@ def get_device(device_id):
         })
     device_data['recent_data'] = data_list
     
-    return jsonify(device_data), 200
+    return ApiResponseBuilder.success(data=device_data).to_json(), 200
 
 
 @devices.route('', methods=['POST'])
@@ -121,46 +136,57 @@ def register_device():
     current_user_id = get_jwt_identity()
     user = User.query.get(current_user_id)
     
-    if user.role not in ['admin', 'volunteer']:
-        return jsonify({'message': '权限不足'}), 403
+    if not user or user.role not in ['admin', 'volunteer']:
+        raise ForbiddenException(message='权限不足')
     
     data = request.get_json()
     
-    if not data or 'device_code' not in data or 'device_type' not in data or 'elderly_id' not in data:
-        return jsonify({'message': '缺少必要参数'}), 400
+    if not data:
+        raise BadRequestException(message='缺少请求数据')
+    
+    required_fields = ['device_code', 'device_type', 'elderly_id']
+    for field in required_fields:
+        if field not in data:
+            raise BadRequestException(message=f'缺少必要参数: {field}')
     
     if SmartDevice.query.filter_by(device_code=data['device_code']).first():
-        return jsonify({'message': '设备代码已存在'}), 400
+        raise ConflictException(message='设备代码已存在')
     
     elderly = Elderly.query.get(data['elderly_id'])
     if not elderly:
-        return jsonify({'message': '老人不存在'}), 404
+        raise NotFoundException(message=f'老人不存在: {data["elderly_id"]}')
     
-    device = SmartDevice(
-        device_code=data['device_code'],
-        device_type=data['device_type'],
-        elderly_id=data['elderly_id'],
-        name=data.get('name'),
-        location=data.get('location'),
-        is_alert_enabled=data.get('is_alert_enabled', True)
-    )
+    def create_device():
+        device = SmartDevice(
+            device_code=data['device_code'],
+            device_type=data['device_type'],
+            elderly_id=data['elderly_id'],
+            name=data.get('name'),
+            location=data.get('location'),
+            is_alert_enabled=data.get('is_alert_enabled', True)
+        )
+        db.session.add(device)
+        db.session.flush()
+        return device
     
-    db.session.add(device)
+    result = execute_db_operation(db, create_device, commit=True)
     
-    try:
-        db.session.commit()
-        return jsonify({
-            'message': '设备注册成功',
-            'device': {
-                'id': device.id,
-                'device_code': device.device_code,
-                'device_type': device.device_type
-            }
-        }), 201
-        
-    except Exception as e:
-        db.session.rollback()
-        return jsonify({'message': '注册失败', 'error': str(e)}), 500
+    if not result.success:
+        logger.error(f"Failed to register device: {result.error}")
+        raise BadRequestException(message=f'设备注册失败: {str(result.error)}')
+    
+    device = result.data
+    
+    logger.info(f"Device registered successfully: {device.device_code}")
+    
+    return ApiResponseBuilder.created(
+        data={
+            'id': device.id,
+            'device_code': device.device_code,
+            'device_type': device.device_type
+        },
+        message='设备注册成功'
+    ).to_json(), 201
 
 
 @devices.route('/<int:device_id>', methods=['PUT'])
@@ -169,28 +195,35 @@ def update_device(device_id):
     current_user_id = get_jwt_identity()
     user = User.query.get(current_user_id)
     
-    if user.role not in ['admin', 'volunteer']:
-        return jsonify({'message': '权限不足'}), 403
+    if not user or user.role not in ['admin', 'volunteer']:
+        raise ForbiddenException(message='权限不足')
     
-    device = SmartDevice.query.get_or_404(device_id)
-    data = request.get_json()
+    device = SmartDevice.query.get(device_id)
+    if not device:
+        raise NotFoundException(message=f'设备不存在: {device_id}')
     
-    if 'name' in data:
-        device.name = data['name']
-    if 'location' in data:
-        device.location = data['location']
-    if 'status' in data:
-        device.status = data['status']
-    if 'is_alert_enabled' in data:
-        device.is_alert_enabled = data['is_alert_enabled']
+    data = request.get_json() or {}
     
-    try:
-        db.session.commit()
-        return jsonify({'message': '设备更新成功'}), 200
-        
-    except Exception as e:
-        db.session.rollback()
-        return jsonify({'message': '更新失败', 'error': str(e)}), 500
+    def update():
+        if 'name' in data:
+            device.name = data['name']
+        if 'location' in data:
+            device.location = data['location']
+        if 'status' in data:
+            device.status = data['status']
+        if 'is_alert_enabled' in data:
+            device.is_alert_enabled = data['is_alert_enabled']
+        return device
+    
+    result = execute_db_operation(db, update, commit=True)
+    
+    if not result.success:
+        logger.error(f"Failed to update device {device_id}: {result.error}")
+        raise BadRequestException(message=f'设备更新失败: {str(result.error)}')
+    
+    logger.info(f"Device updated successfully: {device_id}")
+    
+    return ApiResponseBuilder.success(message='设备更新成功').to_json(), 200
 
 
 @devices.route('/report', methods=['POST'])
@@ -198,51 +231,86 @@ def report_device_data():
     data = request.get_json()
     
     if not data or 'device_code' not in data:
-        return jsonify({'message': '缺少设备代码'}), 400
+        raise BadRequestException(message='缺少设备代码')
     
-    device = SmartDevice.query.filter_by(device_code=data['device_code']).first()
+    device_code = data['device_code']
+    device = SmartDevice.query.filter_by(device_code=device_code).first()
+    
     if not device:
-        return jsonify({'message': '设备不存在'}), 404
+        raise NotFoundException(message=f'设备不存在: {device_code}')
     
-    device.last_heartbeat = datetime.utcnow()
-    if 'battery_level' in data:
-        device.battery_level = data['battery_level']
+    if device.status != 'active':
+        raise BadRequestException(message='设备未激活')
     
-    device_data = DeviceData(
-        device_id=device.id,
-        data_type=data.get('data_type', 'heartbeat'),
-        value=data.get('value'),
-        numeric_value=data.get('numeric_value'),
-        latitude=data.get('latitude'),
-        longitude=data.get('longitude'),
-        is_alert=data.get('is_alert', False),
-        timestamp=datetime.utcnow()
+    from app.tasks.device_tasks import process_device_data
+    
+    task = process_device_data.delay(
+        device_code=device_code,
+        data=data
     )
     
-    db.session.add(device_data)
+    is_alert = data.get('is_alert', False) and device.is_alert_enabled
     
-    try:
-        db.session.commit()
-        
-        if data.get('is_alert') and device.is_alert_enabled:
-            alert_service = AlertService(db)
-            alert = alert_service.create_alert_from_device(device, device_data)
-            return jsonify({
-                'message': '数据上报成功，已触发预警',
-                'alert_id': alert.id if alert else None
-            }), 200
-        
-        return jsonify({'message': '数据上报成功'}), 200
-        
-    except Exception as e:
-        db.session.rollback()
-        return jsonify({'message': '上报失败', 'error': str(e)}), 500
+    logger.info(
+        f"Device data report received: {device_code}, "
+        f"is_alert: {is_alert}, task_id: {task.id}"
+    )
+    
+    response_data = {
+        'task_id': task.id,
+        'status': 'processing',
+        'is_alert': is_alert
+    }
+    
+    if is_alert:
+        return ApiResponseBuilder.success(
+            data=response_data,
+            message='数据上报成功，已触发预警处理'
+        ).to_json(), 202
+    else:
+        return ApiResponseBuilder.success(
+            data=response_data,
+            message='数据上报成功'
+        ).to_json(), 202
+
+
+@devices.route('/batch-report', methods=['POST'])
+def batch_report_device_data():
+    data = request.get_json()
+    
+    if not data or 'devices' not in data:
+        raise BadRequestException(message='缺少设备数据')
+    
+    devices_data = data['devices']
+    
+    if not isinstance(devices_data, list):
+        raise BadRequestException(message='设备数据格式错误，应为数组')
+    
+    from app.tasks.device_tasks import batch_process_device_data
+    
+    task = batch_process_device_data.delay(devices_data)
+    
+    logger.info(
+        f"Batch device data report received, "
+        f"count: {len(devices_data)}, task_id: {task.id}"
+    )
+    
+    return ApiResponseBuilder.success(
+        data={
+            'task_id': task.id,
+            'status': 'processing',
+            'count': len(devices_data)
+        },
+        message='批量数据上报成功，正在处理中'
+    ).to_json(), 202
 
 
 @devices.route('/<int:device_id>/data', methods=['GET'])
 @jwt_required()
 def get_device_data(device_id):
-    device = SmartDevice.query.get_or_404(device_id)
+    device = SmartDevice.query.get(device_id)
+    if not device:
+        raise NotFoundException(message=f'设备不存在: {device_id}')
     
     page = request.args.get('page', 1, type=int)
     per_page = request.args.get('per_page', 20, type=int)
@@ -286,13 +354,13 @@ def get_device_data(device_id):
             'timestamp': data.timestamp.isoformat()
         })
     
-    return jsonify({
-        'device_code': device.device_code,
-        'data': data_list,
-        'total': pagination.total,
-        'pages': pagination.pages,
-        'current_page': page
-    }), 200
+    return ApiResponseBuilder.paginated(
+        items=data_list,
+        total=pagination.total,
+        page=page,
+        per_page=per_page,
+        pages=pagination.pages
+    ).to_json(), 200
 
 
 @devices.route('/<int:device_id>/toggle-alert', methods=['POST'])
@@ -301,25 +369,34 @@ def toggle_device_alert(device_id):
     current_user_id = get_jwt_identity()
     user = User.query.get(current_user_id)
     
-    if user.role not in ['admin', 'volunteer', 'elderly']:
-        return jsonify({'message': '权限不足'}), 403
+    if not user or user.role not in ['admin', 'volunteer', 'elderly']:
+        raise ForbiddenException(message='权限不足')
     
-    device = SmartDevice.query.get_or_404(device_id)
+    device = SmartDevice.query.get(device_id)
+    if not device:
+        raise NotFoundException(message=f'设备不存在: {device_id}')
     
     if user.role == 'elderly':
         elderly = user.elderly_profile
         if elderly and device.elderly_id != elderly.id:
-            return jsonify({'message': '无权操作此设备'}), 403
+            raise ForbiddenException(message='无权操作此设备')
     
-    device.is_alert_enabled = not device.is_alert_enabled
+    def toggle():
+        device.is_alert_enabled = not device.is_alert_enabled
+        return device.is_alert_enabled
     
-    try:
-        db.session.commit()
-        return jsonify({
-            'message': '预警状态已更新',
-            'is_alert_enabled': device.is_alert_enabled
-        }), 200
-        
-    except Exception as e:
-        db.session.rollback()
-        return jsonify({'message': '操作失败', 'error': str(e)}), 500
+    result = execute_db_operation(db, toggle, commit=True)
+    
+    if not result.success:
+        logger.error(f"Failed to toggle alert for device {device_id}: {result.error}")
+        raise BadRequestException(message=f'操作失败: {str(result.error)}')
+    
+    logger.info(f"Alert toggled for device {device_id}: is_alert_enabled={result.data}")
+    
+    return ApiResponseBuilder.success(
+        data={
+            'device_id': device_id,
+            'is_alert_enabled': result.data
+        },
+        message='预警状态已更新'
+    ).to_json(), 200

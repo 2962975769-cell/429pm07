@@ -3,6 +3,13 @@ Flask-SQLAlchemy==3.1.1
 Flask-Login==0.6.3
 Flask-Bcrypt==1.0.1
 Flask-JWT-Extended==4.6.0
+Flask-CORS==4.0.0
 SQLAlchemy==2.0.23
 python-dotenv==1.0.0
 geopy==2.4.0
+celery==5.3.6
+redis==5.0.1
+click==8.1.7
+gunicorn==21.2.0
+python-json-logger==2.0.7
+werkzeug==3.0.1
