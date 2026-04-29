@@ -1,5 +1,5 @@
 from datetime import datetime
-from typing import Dict, Any, Optional
+from typing import Dict, Any, Optional, List
 import logging
 
 from app.celery_app import celery
@@ -8,6 +8,57 @@ from app.models import SmartDevice, DeviceData, Elderly
 from app.utils.database import DatabaseContext
 
 logger = logging.getLogger(__name__)
+
+VITAL_SIGN_TYPES = {
+    'heart_rate': 'heart_rate',
+    'temperature': 'temperature',
+    'blood_pressure_systolic': 'blood_pressure_systolic',
+    'blood_pressure_diastolic': 'blood_pressure_diastolic',
+    'respiratory_rate': 'respiratory_rate',
+    'heart_rate_abnormal': 'heart_rate',
+    'temperature_abnormal': 'temperature',
+}
+
+
+def _get_timeseries_service():
+    from app.timeseries.service import get_timeseries_service
+    return get_timeseries_service()
+
+
+def _analyze_vital_sign(
+    data_type: str,
+    numeric_value: Optional[float],
+    device_id: int,
+    elderly_id: Optional[int] = None
+) -> Optional[Dict[str, Any]]:
+    if numeric_value is None:
+        return None
+    
+    mapped_type = VITAL_SIGN_TYPES.get(data_type)
+    if not mapped_type:
+        return None
+    
+    try:
+        ts_service = _get_timeseries_service()
+        analysis_result = ts_service.analyze_vital_sign(
+            sign_type=mapped_type,
+            value=numeric_value,
+            timestamp=datetime.utcnow().timestamp(),
+            device_id=device_id,
+            elderly_id=elderly_id
+        )
+        
+        logger.debug(
+            f"Timeseries analysis for {mapped_type}={numeric_value}: "
+            f"is_anomaly={analysis_result.get('is_anomaly', False)}, "
+            f"severity={analysis_result.get('severity')}"
+        )
+        
+        return analysis_result
+        
+    except Exception as e:
+        logger.warning(f"Failed to analyze vital sign: {e}")
+        return None
 
 
 @celery.task(
@@ -55,31 +106,72 @@ def process_device_data(self, device_code: str, data: Dict[str, Any]) -> Dict[st
         db.session.add(device_data)
         db.session.flush()
         
+        elderly = device.elderly
+        elderly_id = elderly.id if elderly else None
+        
+        data_type = data.get('data_type', 'heartbeat')
+        numeric_value = data.get('numeric_value')
+        
+        timeseries_analysis = None
+        if numeric_value is not None:
+            timeseries_analysis = _analyze_vital_sign(
+                data_type=data_type,
+                numeric_value=numeric_value,
+                device_id=device.id,
+                elderly_id=elderly_id
+            )
+        
         should_alert = (
             data.get('is_alert', False) and 
             device.is_alert_enabled
         )
         
-        if should_alert:
+        if timeseries_analysis:
+            baseline_check = timeseries_analysis.get('baseline_check', {})
+            if baseline_check.get('is_critical') and device.is_alert_enabled:
+                logger.warning(
+                    f"Critical baseline anomaly detected: {data_type}={numeric_value}, "
+                    f"message={baseline_check.get('message')}"
+                )
+                should_alert = True
+                
+                if not data.get('is_alert'):
+                    from app.tasks.alert_tasks import process_alert
+                    process_alert.delay(
+                        device_id=device.id,
+                        device_data_id=device_data.id,
+                        alert_type=data_type
+                    )
+        
+        if should_alert and data.get('is_alert'):
             logger.info(f"Alert condition detected for device: {device_code}")
             
             from app.tasks.alert_tasks import process_alert
             process_alert.delay(
                 device_id=device.id,
                 device_data_id=device_data.id,
-                alert_type=data.get('data_type', 'emergency')
+                alert_type=data_type
             )
         
         db.session.commit()
         
         logger.info(f"Device data processed successfully: {device_code}")
         
-        return {
+        result = {
             'status': 'success',
             'device_code': device_code,
             'data_id': device_data.id,
             'alert_triggered': should_alert
         }
+        
+        if timeseries_analysis:
+            result['timeseries_analysis'] = {
+                'is_anomaly': timeseries_analysis.get('is_anomaly', False),
+                'severity': timeseries_analysis.get('severity'),
+                'baseline_check': timeseries_analysis.get('baseline_check', {})
+            }
+        
+        return result
         
     except Exception as e:
         logger.error(f"Error processing device data: {str(e)}", exc_info=True)

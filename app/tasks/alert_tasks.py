@@ -1,4 +1,4 @@
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Dict, Any, List, Optional, Tuple
 import logging
 import uuid
@@ -9,8 +9,9 @@ from app.models import (
     Alert, AlertRecipient, SmartDevice, DeviceData,
     Elderly, Volunteer, VolunteerGroup, Grid, User
 )
-from app.utils.geo import calculate_distance, find_entities_in_radius
-from app.utils.database import DatabaseContext
+from app.services.geo_service import get_geo_service
+from app.services.config_center import get_config_center
+from app.services.event_bus import get_event_bus, EventType
 
 logger = logging.getLogger(__name__)
 
@@ -71,6 +72,13 @@ ALERT_TYPES_CONFIG = {
         'notify_volunteers': True,
         'notify_family': True,
         'notify_leaders': True
+    },
+    'anomaly_detected': {
+        'name': '时序异常检测',
+        'level': 'critical',
+        'notify_volunteers': True,
+        'notify_family': True,
+        'notify_leaders': True
     }
 }
 
@@ -85,12 +93,50 @@ def _get_alert_config(alert_type: str) -> Dict[str, Any]:
     return ALERT_TYPES_CONFIG.get(alert_type, ALERT_TYPES_CONFIG['emergency_button'])
 
 
-def _find_nearby_volunteers(
-    target_lat: float,
-    target_lon: float,
-    radius_km: float = 5.0,
-    limit: int = 10
-) -> List[Tuple[Volunteer, float]]:
+def _find_nearby_volunteers_optimized(
+    latitude: float,
+    longitude: float,
+    grid_id: Optional[int] = None,
+    radius_km: Optional[float] = None,
+    limit: Optional[int] = None
+) -> List[Tuple[Dict[str, Any], float]]:
+    config_center = get_config_center()
+    geo_config = config_center.get_effective_geo_config(grid_id)
+    
+    actual_radius = radius_km or geo_config.volunteer_search_radius_km
+    actual_limit = limit or geo_config.max_nearby_volunteers
+    
+    try:
+        geo_service = get_geo_service()
+        results = geo_service.find_nearby_volunteers(
+            latitude=latitude,
+            longitude=longitude,
+            radius_km=actual_radius,
+            limit=actual_limit,
+            sort_by_distance=True,
+            only_leaders=False
+        )
+        
+        logger.info(
+            f"GEO index query: found {len(results)} volunteers "
+            f"within {actual_radius}km"
+        )
+        
+        return results
+        
+    except Exception as e:
+        logger.warning(f"GEO service failed, falling back to database query: {e}")
+        return _find_nearby_volunteers_db(latitude, longitude, actual_radius, actual_limit)
+
+
+def _find_nearby_volunteers_db(
+    latitude: float,
+    longitude: float,
+    radius_km: float,
+    limit: int
+) -> List[Tuple[Dict[str, Any], float]]:
+    from app.utils.geo import calculate_distance
+    
     all_volunteers = Volunteer.query.join(User).all()
     
     nearby_volunteers = []
@@ -98,12 +144,21 @@ def _find_nearby_volunteers(
         user = volunteer.user
         if user.latitude and user.longitude:
             distance = calculate_distance(
-                target_lat, target_lon,
+                latitude, longitude,
                 user.latitude, user.longitude
             )
             
             if distance <= radius_km:
-                nearby_volunteers.append((volunteer, distance))
+                volunteer_data = {
+                    'id': volunteer.id,
+                    'user_id': user.id,
+                    'name': user.full_name,
+                    'phone': user.phone,
+                    'is_leader': volunteer.is_leader,
+                    'rating': volunteer.rating,
+                    'grid_id': volunteer.group_id
+                }
+                nearby_volunteers.append((volunteer_data, distance))
     
     nearby_volunteers.sort(key=lambda x: x[1])
     return nearby_volunteers[:limit]
@@ -148,6 +203,9 @@ def process_alert(
         
         alert_code = _generate_alert_code()
         
+        latitude = device_data.latitude if device_data else elderly.user.latitude
+        longitude = device_data.longitude if device_data else elderly.user.longitude
+        
         alert = Alert(
             alert_code=alert_code,
             elderly_id=elderly.id,
@@ -155,8 +213,8 @@ def process_alert(
             alert_type=alert_type,
             alert_level=alert_config['level'],
             description=f"{elderly.user.full_name}触发了{alert_config['name']}告警",
-            latitude=device_data.latitude if device_data else elderly.user.latitude,
-            longitude=device_data.longitude if device_data else elderly.user.longitude,
+            latitude=latitude,
+            longitude=longitude,
             status='pending'
         )
         
@@ -167,34 +225,44 @@ def process_alert(
         recipients_data = []
         
         if alert_config['notify_volunteers']:
-            if elderly.user.latitude and elderly.user.longitude:
-                nearby_volunteers = _find_nearby_volunteers(
-                    elderly.user.latitude,
-                    elderly.user.longitude,
-                    radius_km=5.0,
-                    limit=5
+            if latitude and longitude:
+                nearby_volunteers = _find_nearby_volunteers_optimized(
+                    latitude=latitude,
+                    longitude=longitude,
+                    grid_id=elderly.grid_id
                 )
                 
-                for volunteer, distance in nearby_volunteers:
-                    if volunteer.user.id not in recipient_user_ids:
-                        recipient_user_ids.add(volunteer.user.id)
+                for volunteer_data, distance in nearby_volunteers:
+                    user_id = volunteer_data.get('user_id')
+                    if user_id and user_id not in recipient_user_ids:
+                        recipient_user_ids.add(user_id)
                         recipients_data.append({
-                            'user_id': volunteer.user.id,
-                            'recipient_type': 'volunteer'
+                            'user_id': user_id,
+                            'recipient_type': 'volunteer',
+                            'distance': distance
                         })
         
         if alert_config['notify_leaders'] and elderly.grid_id:
-            grid = Grid.query.get(elderly.grid_id)
-            if grid:
-                for group in grid.volunteer_groups.all():
-                    if group.leader_id:
-                        leader_volunteer = Volunteer.query.get(group.leader_id)
-                        if leader_volunteer and leader_volunteer.user.id not in recipient_user_ids:
-                            recipient_user_ids.add(leader_volunteer.user.id)
-                            recipients_data.append({
-                                'user_id': leader_volunteer.user.id,
-                                'recipient_type': 'group_leader'
-                            })
+            try:
+                geo_service = get_geo_service()
+                grid_config = geo_service.get_closest_grid(latitude, longitude) if latitude and longitude else None
+                
+                if grid_config:
+                    grid_id = grid_config[0].get('id') if grid_config else elderly.grid_id
+                    grid = Grid.query.get(grid_id)
+                    
+                    if grid:
+                        for group in grid.volunteer_groups.all():
+                            if group.leader_id:
+                                leader_volunteer = Volunteer.query.get(group.leader_id)
+                                if leader_volunteer and leader_volunteer.user.id not in recipient_user_ids:
+                                    recipient_user_ids.add(leader_volunteer.user.id)
+                                    recipients_data.append({
+                                        'user_id': leader_volunteer.user.id,
+                                        'recipient_type': 'group_leader'
+                                    })
+            except Exception as e:
+                logger.warning(f"Failed to find leaders via GEO: {e}")
         
         if alert_config['notify_family'] and elderly.emergency_contact_phone:
             emergency_users = User.query.filter_by(
@@ -222,19 +290,63 @@ def process_alert(
         
         logger.info(f"Alert created: {alert_code} with {len(recipients_data)} recipients")
         
-        for recipient_data in recipients_data:
-            from app.tasks.notification_tasks import send_alert_notification
-            send_alert_notification.delay(
-                recipient_user_id=recipient_data['user_id'],
-                alert_id=alert.id,
-                recipient_type=recipient_data['recipient_type']
+        try:
+            event_bus = get_event_bus()
+            event_bus.publish(
+                EventType.ALERT_CREATED,
+                data={
+                    'alert_id': alert.id,
+                    'alert_code': alert_code,
+                    'alert_type': alert_type,
+                    'alert_level': alert_config['level'],
+                    'elderly_id': elderly.id,
+                    'elderly_name': elderly.user.full_name,
+                    'latitude': latitude,
+                    'longitude': longitude,
+                    'recipients': recipients_data
+                },
+                priority='high' if alert_config['level'] in ['critical', 'high'] else 'normal'
             )
+        except Exception as e:
+            logger.warning(f"Failed to publish alert event: {e}")
+        
+        if recipients_data:
+            try:
+                from celery import group
+                from app.tasks.notification_tasks import send_alert_notification
+                
+                notification_tasks = group(
+                    send_alert_notification.s(
+                        recipient_user_id=recipient_data['user_id'],
+                        alert_id=alert.id,
+                        recipient_type=recipient_data['recipient_type']
+                    ) for recipient_data in recipients_data
+                )
+                
+                notification_tasks.delay()
+                
+                logger.info(f"Queued {len(recipients_data)} notification tasks via Celery Group")
+                
+            except Exception as e:
+                logger.error(f"Failed to queue notification tasks: {e}")
+                
+                for recipient_data in recipients_data:
+                    try:
+                        from app.tasks.notification_tasks import send_alert_notification
+                        send_alert_notification.delay(
+                            recipient_user_id=recipient_data['user_id'],
+                            alert_id=alert.id,
+                            recipient_type=recipient_data['recipient_type']
+                        )
+                    except Exception:
+                        pass
         
         return {
             'status': 'success',
             'alert_code': alert_code,
             'alert_id': alert.id,
-            'recipient_count': len(recipients_data)
+            'recipient_count': len(recipients_data),
+            'used_geo_index': True
         }
         
     except Exception as e:
@@ -275,6 +387,9 @@ def create_manual_alert(
         alert_config = _get_alert_config(alert_type)
         alert_code = _generate_alert_code()
         
+        actual_latitude = latitude or elderly.user.latitude
+        actual_longitude = longitude or elderly.user.longitude
+        
         alert = Alert(
             alert_code=alert_code,
             elderly_id=elderly_id,
@@ -282,8 +397,8 @@ def create_manual_alert(
             alert_type=alert_type,
             alert_level=alert_config['level'],
             description=description or f"{elderly.user.full_name}触发了{alert_config['name']}告警",
-            latitude=latitude or elderly.user.latitude,
-            longitude=longitude or elderly.user.longitude,
+            latitude=actual_latitude,
+            longitude=actual_longitude,
             status='pending'
         )
         
@@ -293,19 +408,19 @@ def create_manual_alert(
         recipient_user_ids = set()
         recipients_data = []
         
-        if elderly.user.latitude and elderly.user.longitude:
-            nearby_volunteers = _find_nearby_volunteers(
-                elderly.user.latitude,
-                elderly.user.longitude,
-                radius_km=5.0,
-                limit=5
+        if actual_latitude and actual_longitude:
+            nearby_volunteers = _find_nearby_volunteers_optimized(
+                latitude=actual_latitude,
+                longitude=actual_longitude,
+                grid_id=elderly.grid_id
             )
             
-            for volunteer, distance in nearby_volunteers:
-                if volunteer.user.id not in recipient_user_ids:
-                    recipient_user_ids.add(volunteer.user.id)
+            for volunteer_data, distance in nearby_volunteers:
+                user_id = volunteer_data.get('user_id')
+                if user_id and user_id not in recipient_user_ids:
+                    recipient_user_ids.add(user_id)
                     recipients_data.append({
-                        'user_id': volunteer.user.id,
+                        'user_id': user_id,
                         'recipient_type': 'volunteer'
                     })
         
@@ -346,13 +461,22 @@ def create_manual_alert(
         
         db.session.commit()
         
-        for recipient_data in recipients_data:
+        try:
+            from celery import group
             from app.tasks.notification_tasks import send_alert_notification
-            send_alert_notification.delay(
-                recipient_user_id=recipient_data['user_id'],
-                alert_id=alert.id,
-                recipient_type=recipient_data['recipient_type']
+            
+            notification_tasks = group(
+                send_alert_notification.s(
+                    recipient_user_id=recipient_data['user_id'],
+                    alert_id=alert.id,
+                    recipient_type=recipient_data['recipient_type']
+                ) for recipient_data in recipients_data
             )
+            
+            notification_tasks.delay()
+            
+        except Exception as e:
+            logger.error(f"Failed to queue notification tasks: {e}")
         
         return {
             'status': 'success',
@@ -376,9 +500,12 @@ def create_manual_alert(
 def check_pending_alerts() -> Dict[str, Any]:
     logger.info("Checking pending alerts")
     
-    from datetime import timedelta
+    config_center = get_config_center()
+    alert_config = config_center.get_alert_config()
     
-    threshold_time = datetime.utcnow() - timedelta(minutes=15)
+    escalation_minutes = alert_config.escalation_minutes
+    
+    threshold_time = datetime.utcnow() - timedelta(minutes=escalation_minutes)
     
     pending_alerts = Alert.query.filter(
         Alert.status == 'pending',
@@ -388,11 +515,44 @@ def check_pending_alerts() -> Dict[str, Any]:
     if pending_alerts:
         logger.warning(f"Found {len(pending_alerts)} pending alerts exceeding threshold")
         
-        for alert in pending_alerts:
+        try:
+            from celery import group
             from app.tasks.notification_tasks import send_escalation_notification
-            send_escalation_notification.delay(alert.id)
+            
+            escalation_tasks = group(
+                send_escalation_notification.s(alert.id) for alert in pending_alerts
+            )
+            
+            escalation_tasks.delay()
+            
+            try:
+                event_bus = get_event_bus()
+                for alert in pending_alerts:
+                    event_bus.publish(
+                        EventType.ALERT_ESCALATED,
+                        data={
+                            'alert_id': alert.id,
+                            'alert_code': alert.alert_code,
+                            'alert_type': alert.alert_type,
+                            'pending_minutes': escalation_minutes
+                        },
+                        priority='high'
+                    )
+            except Exception as e:
+                logger.warning(f"Failed to publish escalation event: {e}")
+            
+        except Exception as e:
+            logger.error(f"Failed to queue escalation tasks: {e}")
+            
+            for alert in pending_alerts:
+                try:
+                    from app.tasks.notification_tasks import send_escalation_notification
+                    send_escalation_notification.delay(alert.id)
+                except Exception:
+                    pass
     
     return {
         'status': 'completed',
-        'pending_alerts_count': len(pending_alerts)
+        'pending_alerts_count': len(pending_alerts),
+        'escalation_threshold_minutes': escalation_minutes
     }
